@@ -1,1036 +1,1023 @@
 /**
- * dsh-brainyaiclaw — Host half.
+ * BrainyAIClaw — Host half.
  *
- * Registers one LLM provider route (`brainyaiclaw`, displayed as `BAC`) that
- * serves BrainyAIClaw's model list to DeepSeek Harness.
+ * Keeps one DSH pi-ai provider route (`bac`, shown as **BAC**) aligned with the
+ * BrainyAIClaw installation on this machine:
  *
- * BrainyAIClaw owns the endpoint and the credential. Both are read here and
- * never edited: the endpoint is the app's OpenAI-compatible gateway, and the
- * key is the login token the app keeps in `clawcommon.config.json`, re-read on
- * a timer and on every HTTP 401 so a rotated token reaches the next request
- * without a restart.
+ * - the bearer token comes from BrainyAIClaw's `clawcommon.config.json`;
+ * - the endpoint, deployment headers and model catalog come from BrainyAIClaw's
+ *   `openclaw/state/openclaw.json`, translated from its loopback proxy address
+ *   to the public gateway (so DSH works while BrainyAIClaw is not running);
+ * - the model list, per-model overrides and reasoning levels the user edits on
+ *   the **BAC 模型设置** page are merged into that catalog;
+ * - the result is written into the `llm-pi-ai` settings section, so the Models
+ *   page shows the BAC provider and the composer lists its models.
  *
- * The endpoint is the public gateway, not the app's loopback proxy, so the
- * route keeps working whether BrainyAIClaw is running or not.
+ * The same page can probe one model on demand: a text call, a red-square image
+ * call and one call per reasoning level, all straight against BrainyAIClaw's
+ * gateway. Results land back in this plugin's Config, so the page can show them
+ * and adopt the levels the endpoint actually served.
  *
- * The model list comes from the app's own `openclaw.json` when that file
- * exists, and from the bundled catalog otherwise, so the provider keeps a full
- * model list even before the app has ever written its configuration.
- *
- * Per-model display names, enable switches and input modalities are the
- * plugin's own user state, kept in `<DSH_HOME>/dsh-brainyaiclaw/state.json`.
- * `client.js` renders the page that edits them.
+ * Everything is re-synced at profile start, on every BAC settings change and on
+ * a timer, so a token or catalog refresh in BrainyAIClaw reaches DSH without a
+ * restart. No secret is ever written to the profile patch: the token lives in
+ * the credential store and the profile names only `BRAINYAICLAW_API_KEY`.
  */
 
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-/** Route id this plugin owns. */
-const PROVIDER = 'brainyaiclaw'
-/** Menu label the model picker shows for the route. */
-const PROVIDER_NAME = 'BAC'
-/** Credential reference the route's bearer token resolves through. */
-const CREDENTIAL_REF = 'BRAINYAICLAW_API_KEY'
-/** BrainyAIClaw's OpenAI-compatible gateway. */
-const DEFAULT_BASE_URL = 'https://gpt.sinohealth.com/v2/openai'
-/** Deployment headers the gateway attributes requests with. */
-const GATEWAY_HEADERS = { bizType: 'BrainyAIClaw', client: '10' }
-/** Host HTTP path the settings page reads the catalog from. */
-export const CATALOG_ROUTE = '/api/brainyaiclaw/catalog'
-/** Host HTTP path the settings page writes model preferences to. */
-export const PREFERENCES_ROUTE = '/api/brainyaiclaw/preferences'
+/** Route id under `llm-pi-ai`. Stable: settings paths and the page address it. */
+export const PROVIDER_ID = 'bac'
+/** Provider title shown in the model picker and the Models page. */
+export const PROVIDER_NAME = 'BAC'
+/** Credential reference the route resolves its bearer token through. */
+export const CREDENTIAL_REF = 'BRAINYAICLAW_API_KEY'
+/** OpenAI-compatible chat endpoint BrainyAIClaw's proxy forwards to. */
+const FALLBACK_UPSTREAM = 'https://gpt.sinohealth.com/v2/openai'
+const DEFAULT_INTERVAL_MS = 60_000
+const MIN_INTERVAL_MS = 5_000
+/** The settings namespace of the pi-ai adapter row that owns the providers dict. */
+const PI_AI_NS = 'llm-pi-ai'
+/** This plugin's own settings namespace (entry id in the profile). */
+const OWN_NS = 'brainyaiclaw'
 
-/** Reasoning levels offered when the app declares a thinking model without a list. */
-const DEFAULT_REASONING_LEVELS = ['low', 'medium', 'high']
-/** Request-image pixel budget shared by the serializer and `imageRequestTarget`. */
-const REQUEST_IMAGE_MAX_PIXELS = 4194304
-/** Request-image byte target for one model request. */
-const REQUEST_IMAGE_MAX_BYTES = 1048576
-/** How long a read token stays valid before the app's file is checked again. */
-const TOKEN_TTL_MS = 30000
+/** Levels the page offers and the test probes drive. */
+const LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+/** Levels declared for a model when neither the catalog nor the user says otherwise. */
+const DEFAULT_LEVELS = { low: 'low', medium: 'medium', high: 'high' }
+/** 16×16 solid red PNG: the image probe asks which colour fills it. */
+const TEST_IMAGE = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAI0lEQVR4nGM8oaHBQApgIkk1w6gG4gATkergYFQDMYDkUAIAjC0BOK9+IZgAAAAASUVORK5CYII='
 
-/**
- * BrainyAIClaw's own model catalog as of the app version this plugin targets.
- * Used when `openclaw.json` is missing, unreadable, or lists no model.
- */
-const FALLBACK_MODELS = [
-  { id: 'plmf/deepseek-v4.1-flash-1017', name: 'deepseek-v4.1-flash', input: ['text', 'image'], contextWindow: 1000000 },
-  { id: 'wcn/gemini-4-argon', name: 'gemini-4-argon', input: ['text', 'image'], contextWindow: 1000000, reasoning: ['low', 'medium', 'high'] },
-  { id: 'plmf/glm-5.3-flash', name: 'glm-5.3-flash', input: ['text', 'image'], contextWindow: 1000000, reasoning: ['low', 'high', 'xhigh'] },
-  { id: 'inner/sinomed3.0_27b', name: 'sinomed3.0-27b', input: ['text', 'image'], contextWindow: 655360, reasoning: ['low', 'medium', 'xhigh'] },
-  { id: 'wcn/gemini-3.6-flash', name: 'gemini-3.6-flash', input: ['text', 'image'], contextWindow: 1000000, reasoning: ['low', 'medium', 'high'] },
-  { id: 'wcn/gemini-3.8-flash', name: 'gemini-3.8-flash', input: ['text', 'image'], contextWindow: 1000000, reasoning: ['low', 'high', 'xhigh'] },
-  { id: 'wcn/qwen3.8-max', name: 'qwen3.8-max', input: ['text'], contextWindow: 1000000, reasoning: ['low', 'medium', 'high'] },
-  { id: 'wcn/gemini-3.7-flash', name: 'gemini-3.7-flash', input: ['text', 'image'], contextWindow: 1000000 },
-  { id: 'wcn/qwen3.7-plus', name: 'qwen3.7-plus', input: ['text', 'image'], contextWindow: 1000000 },
-  { id: 'wcn/glm-5.2', name: 'glm-5.2', input: ['text'], contextWindow: 1000000 },
-  { id: 'wcn/deepseek-v4-flash', name: 'deepseek-v4-flash', input: ['text'], contextWindow: 1000000 },
-  { id: 'wcn/deepseek-v4-pro', name: 'deepseek-v4-pro', input: ['text'], contextWindow: 1000000 },
-  { id: 'wcn/gpt-5.6-terra', name: 'gpt-5.6-terra', input: ['text', 'image'], contextWindow: 1000000 },
-  { id: 'wcn/gpt-5.5', name: 'gpt-5.5', input: ['text'], contextWindow: 1000000 },
-]
-
-/** Input modalities a model row may declare. */
-const MODALITIES = ['text', 'image']
-
-function note(message) {
-  console.log(`[dsh-brainyaiclaw] ${message}`)
-}
-
-function warn(message, error) {
-  console.warn(`[dsh-brainyaiclaw] ${message}: ${error?.message ?? error}`)
-}
-
-/** An Error carrying harness failure facts, so the terminal chunk names the real code. */
-function failure(message, code, extra) {
-  const error = new Error(message)
-  error.code = code
-  error.failure = { message, code, ...extra }
-  return error
-}
-
-/** Resolve the app's data directory for the current OS user. */
-function appDataDir() {
-  const home = homedir()
-  if (process.platform === 'win32') return process.env.APPDATA || join(home, 'AppData', 'Roaming')
-  if (process.platform === 'darwin') return join(home, 'Library', 'Application Support')
-  return process.env.XDG_CONFIG_HOME || join(home, '.config')
-}
-
-/** Candidate `clawcommon.config.json` paths, most specific first. */
-function tokenPaths() {
-  const appData = join(appDataDir(), 'BrainyAiClaw')
-  return [
-    join(appData, 'clawcommon.config.json'),
-    join(homedir(), 'AppData', 'Roaming', 'BrainyAiClaw', 'clawcommon.config.json'),
-    join(homedir(), 'Library', 'Application Support', 'BrainyAiClaw', 'clawcommon.config.json'),
-    join(homedir(), '.config', 'BrainyAiClaw', 'clawcommon.config.json'),
-  ]
-}
-
-/** Candidate `openclaw.json` paths holding the app's own model catalog. */
-function catalogPaths() {
-  const appData = join(appDataDir(), 'BrainyAiClaw', 'openclaw', 'state')
-  return [
-    join(appData, 'openclaw.json'),
-    join(homedir(), 'AppData', 'Roaming', 'BrainyAiClaw', 'openclaw', 'state', 'openclaw.json'),
-  ]
-}
-
-/** Where this plugin keeps its own per-model preferences. */
-function stateFile() {
-  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
-  return join(dshHome, 'dsh-brainyaiclaw', 'state.json')
-}
-
-/** Normalize one modality list; an empty result falls back to the declared default. */
-function modalitiesOf(value, fallback) {
-  if (!Array.isArray(value)) return [...(fallback ?? ['text'])]
-  const kept = [...new Set(value.filter((entry) => MODALITIES.includes(entry)))]
-  return kept.length > 0 ? kept : [...(fallback ?? ['text'])]
-}
-
-/** Read one model entry of the app's catalog into this plugin's shape. */
-function modelFromApp(entry) {
-  if (typeof entry?.id !== 'string' || entry.id.trim() === '') return undefined
-  const id = entry.id.trim()
-  const name = typeof entry.name === 'string' && entry.name.trim() !== '' ? entry.name.trim() : id
-  const contextWindow = Number.isInteger(entry.contextWindow) && entry.contextWindow > 0 ? entry.contextWindow : 1000000
-  const declared = entry.compat?.supportedReasoningEfforts
-  let reasoning
-  if (Array.isArray(declared) && declared.length > 0) {
-    reasoning = declared.filter((level) => typeof level === 'string' && level.length > 0)
-  } else if (entry.reasoning === true) {
-    const map = entry.thinkingLevelMap
-    const levels =
-      map !== null && typeof map === 'object'
-        ? Object.entries(map)
-            .filter(([, wire]) => typeof wire === 'string' && wire.length > 0)
-            .map(([level]) => level)
-        : []
-    reasoning = levels.length > 0 ? levels : DEFAULT_REASONING_LEVELS
+/** Load the runtime's own schemastery so the Config schema matches the running DSH. */
+function loadSchemastery() {
+  const anchors = []
+  const push = (value) => {
+    if (typeof value === 'string' && value.trim() !== '') anchors.push(value)
   }
-  return {
-    id,
-    name,
-    input: modalitiesOf(entry.input),
-    contextWindow,
-    ...(reasoning === undefined || reasoning.length === 0 ? {} : { reasoning }),
+  push(process.env.DSH_INSTALL_DIR)
+  push(process.argv[1])
+  push(process.env.DSH_PROFILE_DIR)
+  const exeDir = dirname(process.execPath ?? '')
+  if (exeDir !== '') {
+    push(join(exeDir, 'resources', 'app.asar', 'dsh', 'package.json'))
+    push(join(exeDir, '..', 'Resources', 'app.asar', 'dsh', 'package.json'))
   }
-}
-
-/** Read every model the app writes for its own internal-model route. */
-function modelsFromOpenClaw(document) {
-  const providers = document?.models?.providers
-  if (providers === null || providers === undefined || typeof providers !== 'object') return []
-  for (const key of [PROVIDER, 'internalModel', 'lobsterai']) {
-    const route = providers[key]
-    if (route === null || route === undefined || !Array.isArray(route.models)) continue
-    const models = route.models.map(modelFromApp).filter(Boolean)
-    if (models.length > 0) return models
-  }
-  return []
-}
-
-/** Fit one image inside the request pixel budget, preserving its aspect ratio. */
-function requestImageDimensions(width, height, maxPixels) {
-  const pixels = width * height
-  if (!Number.isFinite(pixels) || pixels <= maxPixels) return { width, height }
-  const scale = Math.sqrt(maxPixels / pixels)
-  return {
-    width: Math.max(1, Math.round(width * scale)),
-    height: Math.max(1, Math.round(height * scale)),
-  }
-}
-
-/** Join the text blocks of one harness message. */
-function textOf(message) {
-  return message.content
-    .filter((block) => block.type === 'text')
-    .map((block) => block.text)
-    .join('')
-}
-
-/** Convert harness tool-call blocks into OpenAI `tool_calls`. */
-function toolCallsOf(message) {
-  return message.content
-    .filter((block) => block.type === 'tool-call')
-    .map((block) => ({
-      id: block.id,
-      type: 'function',
-      function: { name: block.name, arguments: block.arguments === '' ? '{}' : block.arguments },
-    }))
-}
-
-/**
- * One OpenAI-format `messages` array for a harness request.
- *
- * Leading system history joins the request-level system prompt; later system
- * and developer text becomes a `<system-reminder>` user message, because the
- * gateway's Completions route has one system message at the head.
- */
-function toOpenAiMessages(options, imageParts) {
-  const system = [options.system]
-  const messages = []
-  let leading = 0
-  for (const message of options.messages) {
-    if (message.role !== 'system') break
-    system.push(textOf(message))
-    leading += 1
-  }
-  for (const message of options.messages.slice(leading)) {
-    switch (message.role) {
-      case 'system':
-      case 'developer': {
-        const text = textOf(message)
-        const reminder = text.replaceAll('</system-reminder>', '<\\/system-reminder>')
-        if (reminder.trim() !== '') {
-          messages.push({ role: 'user', content: `<system-reminder>\n${reminder}\n</system-reminder>` })
-        }
-        break
-      }
-      case 'assistant': {
-        const text = textOf(message)
-        const toolCalls = toolCallsOf(message)
-        messages.push({
-          role: 'assistant',
-          content: text === '' && toolCalls.length > 0 ? null : text,
-          ...(toolCalls.length === 0 ? {} : { tool_calls: toolCalls }),
-        })
-        break
-      }
-      case 'tool': {
-        messages.push({
-          role: 'tool',
-          tool_call_id: message.toolCallId,
-          content: textOf(message) || '(no output)',
-        })
-        break
-      }
-      default: {
-        const parts = []
-        for (const block of message.content) {
-          if (block.type === 'text' && block.text !== '') parts.push({ type: 'text', text: block.text })
-          else if (block.type === 'image') {
-            const encoded = imageParts.get(block.attachment.attachmentId)
-            if (encoded === undefined) continue
-            parts.push({ type: 'image_url', image_url: { url: encoded } })
-          }
-        }
-        const onlyText = parts.every((part) => part.type === 'text')
-        messages.push({
-          role: 'user',
-          content: onlyText ? parts.map((part) => part.text).join('') : parts,
-        })
-        break
-      }
+  push(process.cwd())
+  for (const anchor of [...new Set(anchors)]) {
+    try {
+      const filename = /\.(?:[cm]?js|json)$/u.test(anchor) ? anchor : join(anchor, 'package.json')
+      const req = createRequire(filename)
+      const mod = req('@deepseek-ai/schemastery')
+      const z = mod?.default ?? mod
+      if (z !== undefined && typeof z.object === 'function') return z
+    } catch {
+      // Try the next anchor.
     }
   }
-  const systemText = system.filter((entry) => typeof entry === 'string' && entry.trim() !== '').join('\n\n')
-  return systemText === '' ? messages : [{ role: 'system', content: systemText }, ...messages]
+  return undefined
 }
 
-/** Convert harness tools into OpenAI function tools. */
-function toOpenAiTools(tools) {
-  if (!Array.isArray(tools) || tools.length === 0) return undefined
-  const converted = tools
-    .filter((tool) => tool.deferLoading !== true)
-    .map((tool) => ({
-      type: 'function',
-      function: { name: tool.name, description: tool.description, parameters: tool.parameters },
-    }))
-  return converted.length === 0 ? undefined : converted
+const z = loadSchemastery()
+if (z === undefined) {
+  console.warn('[brainyaiclaw] @deepseek-ai/schemastery is unreachable; the BAC settings page cannot store preferences')
 }
 
-/** Map an OpenAI finish reason onto the harness vocabulary. */
-function finishReasonOf(value) {
-  if (value === 'tool_calls' || value === 'function_call') return { kind: 'tool-calls' }
-  if (value === 'length') return { kind: 'max-tokens' }
-  return { kind: 'stop' }
-}
+const modelPreference = z === undefined
+  ? undefined
+  : z.object({
+    id: z.string().required(),
+    name: z.string(),
+    enabled: z.boolean().default(true),
+    input: z.array(z.union(['text', 'image'])),
+    levels: z.dict(z.string()),
+    reasoning: z.boolean(),
+  })
 
-/** Read one SSE event's `usage` object into a harness `TokenUsage`. */
-function usageOf(usage) {
-  if (usage === null || typeof usage !== 'object') return undefined
-  const inputTokens = Number(usage.prompt_tokens) || 0
-  const outputTokens = Number(usage.completion_tokens) || 0
-  const cacheReadTokens = Number(usage.prompt_tokens_details?.cached_tokens) || 0
-  const reasoningTokens = Number(usage.completion_tokens_details?.reasoning_tokens) || 0
-  return {
-    inputTokens,
-    outputTokens,
-    totalTokens: Number(usage.total_tokens) || inputTokens + outputTokens,
-    ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
-    ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
-  }
-}
+const probeRequest = z === undefined
+  ? undefined
+  : z.object({ id: z.number().default(0), model: z.string().default('') })
 
-/**
- * Cordis function-plugin name.
- */
-export const name = 'dsh-brainyaiclaw'
+const probeResult = z === undefined
+  ? undefined
+  : z.object({
+    requestId: z.number().default(0),
+    model: z.string().default(''),
+    at: z.string().default(''),
+    running: z.boolean().default(false),
+    textOk: z.boolean().default(false),
+    textMs: z.number().default(0),
+    imageOk: z.boolean().default(false),
+    imageMs: z.number().default(0),
+    levels: z.array(z.object({
+      level: z.string().default(''),
+      ok: z.boolean().default(false),
+      ms: z.number().default(0),
+    })).default([]),
+    suggestedLevels: z.dict(z.string()).default({}),
+    /** False when the run was cut short (a plugin reload), so the page offers to retry. */
+    complete: z.boolean().default(false),
+    // One short diagnostic for the first thing that failed, so the stored
+    // result stays small enough to live in the profile patch.
+    note: z.string().default(''),
+  })
 
-/**
- * Services this plugin needs before it activates. `llm` is the registry it
- * adds its route to; everything else — `credentials`, `attachments`,
- * `connection`, `webServer` — is read with `ctx.get()` and may be absent.
- */
+/** Plugin configuration. Model preferences, the probe request and its results are live. */
+export const Config = z === undefined
+  ? undefined
+  : z.object({
+    sourcePath: z.string().default(''),
+    upstreamBaseURL: z.string().default(''),
+    syncIntervalMs: z.number().step(1).min(MIN_INTERVAL_MS).default(DEFAULT_INTERVAL_MS),
+    modelPreferences: z.array(modelPreference).default([]).volatile(),
+    syncRevision: z.number().default(0).volatile(),
+    probeRequest: probeRequest.default({}).volatile(),
+    probeResults: z.dict(probeResult).default({}).volatile(),
+  })
+
+/** The pi-ai adapter is the only hard dependency; settings/credentials are scoped below. */
 export const inject = ['llm']
 
-export function apply(ctx, config = {}) {
-  const options = {
-    baseURL: typeof config.baseURL === 'string' && config.baseURL.trim() !== '' ? config.baseURL.trim() : DEFAULT_BASE_URL,
-    timeoutMs: Number.isFinite(config.timeoutMs) && config.timeoutMs > 0 ? config.timeoutMs : 900000,
-    syncIntervalMs: Number.isFinite(config.syncIntervalMs) && config.syncIntervalMs > 0 ? config.syncIntervalMs : 60000,
-    useAppCatalog: config.useAppCatalog !== false,
-    // The LLM adapter registry is all-or-nothing per route, so exactly one
-    // owner may claim `brainyaiclaw`. Claiming it here is the default and keeps
-    // this plugin self-contained. Setting `registerRoute: false` hands the
-    // route to `llm-pi-ai`, which is what puts the provider row and its
-    // per-model reasoning switches on the built-in Settings -> Models page.
-    // The two owners may never run together.
-    registerRoute: config.registerRoute !== false,
+const note = (message) => { console.log(`[brainyaiclaw] ${message}`) }
+const warn = (message, error) => { console.warn(`[brainyaiclaw] ${message}: ${error?.message ?? error}`) }
+
+function isRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function cleanText(value) {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function dshHome() {
+  const explicit = cleanText(process.env.DSH_HOME)
+  return explicit === '' ? join(homedir(), '.dsh') : explicit
+}
+
+function healthFile() {
+  return join(dshHome(), 'brainyaiclaw-health.json')
+}
+
+function cacheFile() {
+  return join(dshHome(), 'brainyaiclaw-sync-cache.json')
+}
+
+async function readJsonFile(path) {
+  try {
+    return JSON.parse(await readFile(path, 'utf8'))
+  } catch {
+    return undefined
   }
+}
 
-  /** Last successfully read app catalog, so a transient read failure never empties the menu. */
-  let appModels = []
-  /** Where the current catalog came from: `app`, `remembered`, or `bundled`. */
-  let catalogSource = 'bundled'
-  /** Token facts for the settings page; never the token itself. */
-  let tokenState = { configured: false, source: null, checkedAt: null }
-  /** Cached token value plus its read time. */
-  let tokenCache
-  /** Per-model preferences: `{ [modelId]: { name?, enabled?, input? } }`. */
-  let preferences = {}
-  /** The snapshot the settings page reads. */
-  let snapshot = { models: [], updatedAt: null, error: null }
+async function writeJsonFile(path, value) {
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+}
 
-  /** Read the app's catalog from disk; keeps the previous one on failure. */
-  async function refreshCatalog() {
-    if (!options.useAppCatalog) {
-      catalogSource = 'bundled'
-      return
-    }
-    let lastError
-    for (const candidate of catalogPaths()) {
-      try {
-        const document = JSON.parse(await readFile(candidate, 'utf8'))
-        const models = modelsFromOpenClaw(document)
-        if (models.length === 0) {
-          lastError = new Error(`no model list in ${candidate}`)
-          continue
-        }
-        appModels = models
-        catalogSource = 'app'
-        return
-      } catch (error) {
-        lastError = error
-      }
-    }
-    catalogSource = appModels.length > 0 ? 'remembered' : 'bundled'
-    if (lastError !== undefined && appModels.length === 0) {
-      warn('could not read the app model catalog, using the bundled list', lastError)
-    }
+/** Candidate BrainyAIClaw data directories for this OS, most specific first. */
+function candidateDataDirs(sourcePath) {
+  const dirs = []
+  const add = (value) => {
+    const text = cleanText(value)
+    if (text !== '' && !dirs.includes(text)) dirs.push(text)
   }
-
-  /** The provider's base catalog: the app's list, or the bundled fallback. */
-  function baseModels() {
-    const source = appModels.length > 0 ? appModels : FALLBACK_MODELS
-    return source.map((model) => ({ ...model, input: [...model.input] }))
+  const explicit = cleanText(sourcePath)
+  if (explicit !== '') add(explicit)
+  if (process.platform === 'win32') {
+    const appData = cleanText(process.env.APPDATA) || join(homedir(), 'AppData', 'Roaming')
+    add(join(appData, 'BrainyAiClaw'))
+    add(join(homedir(), 'AppData', 'Roaming', 'BrainyAiClaw'))
+  } else if (process.platform === 'darwin') {
+    add(join(homedir(), 'Library', 'Application Support', 'BrainyAiClaw'))
+  } else {
+    const xdg = cleanText(process.env.XDG_CONFIG_HOME) || join(homedir(), '.config')
+    add(join(xdg, 'BrainyAiClaw'))
   }
+  return dirs
+}
 
-  /** One model with the user's preferences applied. */
-  function effectiveModel(model) {
-    const preference = preferences[model.id] ?? {}
-    const enabled = preference.enabled !== false
-    const name = typeof preference.name === 'string' && preference.name.trim() !== '' ? preference.name.trim() : model.name
-    const input = modalitiesOf(preference.input, model.input)
-    return { ...model, name, input, enabled }
+function commonConfigCandidates(dir) {
+  const text = cleanText(dir)
+  if (text === '') return []
+  return text.endsWith('.json')
+    ? [text]
+    : [join(text, 'clawcommon.config.json'), join(text, 'BrainyAiClaw', 'clawcommon.config.json')]
+}
+
+function openClawCandidates(dir) {
+  const text = cleanText(dir)
+  if (text === '') return []
+  const base = text.endsWith('.json') ? dirname(text) : text
+  return [join(base, 'openclaw', 'state', 'openclaw.json')]
+}
+
+function pickClawProvider(document) {
+  if (!isRecord(document)) return undefined
+  const providers = document.models?.providers
+  if (!isRecord(providers)) return undefined
+  if (isRecord(providers.brainyaiclaw)) return providers.brainyaiclaw
+  for (const value of Object.values(providers)) {
+    if (isRecord(value) && isRecord(value.headers) && value.headers.bizType === 'BrainyAIClaw') return value
   }
-
-  /** Enabled models in catalog order. */
-  function enabledModels() {
-    return baseModels().map(effectiveModel).filter((model) => model.enabled)
+  for (const value of Object.values(providers)) {
+    if (isRecord(value) && isLocalUrl(value.baseUrl)) return value
   }
+  return undefined
+}
 
-  /** Resolve one enabled model, or throw the adapter's own failure. */
-  function modelOf(id) {
-    const model = enabledModels().find((entry) => entry.id === id)
-    if (model !== undefined) return model
-    const known = baseModels().some((entry) => entry.id === id)
-    throw failure(
-      known
-        ? `model "${id}" is switched off on the BAC settings page`
-        : `BrainyAIClaw offers no model "${id}" for the BAC provider`,
-      known ? 'MODEL_DISABLED' : 'UNKNOWN_MODEL',
-    )
+function isLocalUrl(value) {
+  try {
+    const host = new URL(String(value)).hostname
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+  } catch {
+    return false
   }
+}
 
-  /** The current login token, re-reading the app's file when it is stale. */
-  async function resolveToken(force = false) {
-    if (!force && tokenCache !== undefined && Date.now() - tokenCache.readAt < TOKEN_TTL_MS) return tokenCache
-    for (const candidate of tokenPaths()) {
-      try {
-        const document = JSON.parse(await readFile(candidate, 'utf8'))
-        const token = typeof document?.claw_user_token === 'string' ? document.claw_user_token.trim() : ''
-        if (token === '') continue
-        tokenCache = { token, path: candidate, readAt: Date.now() }
-        tokenState = { configured: true, source: candidate, checkedAt: new Date().toISOString() }
-        return tokenCache
-      } catch {
-        // try the next candidate
-      }
-    }
-    tokenCache = undefined
-    tokenState = { configured: false, source: null, checkedAt: new Date().toISOString() }
-    throw failure(
-      'BrainyAIClaw has no login token yet; open the app and sign in once, then retry',
-      'MISSING_CREDENTIAL',
-    )
+function normalizeBaseURL(value) {
+  const text = cleanText(value).replace(/\/+$/u, '')
+  return text.replace(/\/chat\/completions$/u, '')
+}
+
+/** Read the public gateway address from BrainyAIClaw's shipped `.env`. */
+async function upstreamFromInstall() {
+  const installs = []
+  const add = (value) => {
+    const text = cleanText(value)
+    if (text !== '' && !installs.includes(text)) installs.push(text)
   }
-
-  /** Keep the harness credential store in step with the app's token. */
-  async function syncCredential() {
-    const credentials = ctx.get('credentials')
-    if (credentials === undefined) return 'unavailable'
-    const { token, path } = await resolveToken(true)
-    const current = await credentials.resolve(CREDENTIAL_REF)
-    if (current?.value === token) return 'current'
-    await credentials.set(CREDENTIAL_REF, token)
-    note(`credential ${current === undefined ? 'seeded' : 'rotated'} from ${path}`)
-    return current === undefined ? 'seeded' : 'rotated'
+  add(process.env.BRAINYAICLAW_DIR)
+  add('C:\\soft\\BAC\\BrainyAiClaw')
+  if (process.platform === 'win32') {
+    add(join(cleanText(process.env['ProgramFiles']) || 'C:\\Program Files', 'BrainyAiClaw'))
+    add(join(cleanText(process.env.LOCALAPPDATA) || '', 'Programs', 'BrainyAiClaw'))
   }
-
-  /** Load this plugin's own per-model preferences. */
-  async function loadPreferences() {
+  for (const install of installs) {
     try {
-      const document = JSON.parse(await readFile(stateFile(), 'utf8'))
-      preferences =
-        document !== null && typeof document?.models === 'object' && document.models !== null ? document.models : {}
+      const env = await readFile(join(install, 'resources', '.env'), 'utf8')
+      const match = env.match(/^\s*VITE_INTERNAL_MODEL_BASE_URL\s*=\s*['"]?([^'"\r\n]+)['"]?\s*$/mu)
+      if (match !== null) {
+        const url = normalizeBaseURL(match[1])
+        if (url !== '') return url
+      }
+    } catch {
+      // Not this installation.
+    }
+  }
+  return undefined
+}
+
+function stringHeaders(value) {
+  if (!isRecord(value)) return {}
+  const headers = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string' && item !== '') headers[key] = item
+  }
+  return headers
+}
+
+function timeoutOf(seconds) {
+  const ms = Math.round(Number(seconds) * 1000)
+  if (!Number.isFinite(ms)) return 600_000
+  return Math.min(Math.max(ms, 60_000), 3_600_000)
+}
+
+function thinkingLevels(map) {
+  if (!isRecord(map)) return undefined
+  const levels = {}
+  for (const key of ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
+    const value = map[key]
+    if (typeof value === 'string' && value !== '') levels[key] = value
+  }
+  return Object.keys(levels).length === 0 ? undefined : levels
+}
+
+/** Wire spellings for the levels one model offers; `off` stays absent so it sends nothing. */
+function levelsOf(pref, raw) {
+  if (isRecord(pref?.levels)) {
+    const declared = thinkingLevels(pref.levels)
+    if (declared !== undefined) return declared
+  }
+  if (pref?.reasoning === false) return false
+  const inherited = thinkingLevels(raw?.thinkingLevelMap)
+  if (inherited !== undefined) return inherited
+  return { ...DEFAULT_LEVELS }
+}
+
+/**
+ * Merge the BrainyAIClaw catalog with the user's saved preferences.
+ *
+ * BrainyAIClaw itself publishes no reasoning levels for most of its models, but
+ * the gateway speaks OpenAI `reasoning_effort`, so every model gets a level set
+ * unless the user turned it off or narrowed it on the BAC page.
+ */
+function buildModels(rawModels, preferences) {
+  const prefById = new Map()
+  for (const pref of Array.isArray(preferences) ? preferences : []) {
+    if (isRecord(pref) && typeof pref.id === 'string' && pref.id !== '') prefById.set(pref.id, pref)
+  }
+  const models = []
+  const seen = new Set()
+  for (const raw of Array.isArray(rawModels) ? rawModels : []) {
+    if (!isRecord(raw) || typeof raw.id !== 'string' || raw.id === '' || seen.has(raw.id)) continue
+    seen.add(raw.id)
+    const pref = prefById.get(raw.id)
+    if (pref?.enabled === false) continue
+    const model = { id: raw.id }
+    model.name = cleanText(pref?.name) || cleanText(raw.name) || raw.id
+    if (Number.isFinite(raw.contextWindow) && raw.contextWindow > 0) {
+      model.contextWindow = Math.trunc(raw.contextWindow)
+    }
+    if (Number.isFinite(raw.maxTokens) && raw.maxTokens > 0) model.maxTokens = Math.trunc(raw.maxTokens)
+    const declared = Array.isArray(pref?.input) && pref.input.length > 0
+      ? pref.input
+      : Array.isArray(raw.input) && raw.input.length > 0 ? raw.input : ['text']
+    const input = declared.filter((item) => item === 'text' || item === 'image')
+    model.input = input.length === 0 ? ['text'] : input
+    const levels = levelsOf(pref, raw)
+    if (levels === false) model.reasoningEfforts = false
+    else model.reasoningEfforts = levels
+    if (isRecord(raw.compat) && typeof raw.compat.supportsReasoningEffort === 'boolean') {
+      model.compat = { supportsReasoningEffort: raw.compat.supportsReasoningEffort }
+    }
+    models.push(model)
+  }
+  return models
+}
+
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`
+  if (isRecord(value)) {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'null'
+}
+
+function tokenExpiry(token) {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'))
+    return typeof payload.exp === 'number' ? new Date(payload.exp * 1000).toISOString() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * A settings write goes through the HMR transaction queue, which refuses to
+ * start while the profile is still mounting this plugin. Wait that window out
+ * instead of giving up on the first activation pass.
+ */
+async function writeProviderProfileEventually(settings, profile) {
+  const deadline = Date.now() + 20_000
+  for (;;) {
+    try {
+      return await writeProviderProfile(settings, profile)
     } catch (error) {
-      if (error?.code !== 'ENOENT') warn('could not read the preference file', error)
-      preferences = {}
+      const message = String(error?.message ?? error)
+      if (!/HMR transactions cannot be nested/iu.test(message) || Date.now() >= deadline) throw error
+      await delay(750)
     }
   }
+}
 
-  /** Persist per-model preferences atomically. */
-  async function savePreferences() {
-    const path = stateFile()
-    await mkdir(dirname(path), { recursive: true })
-    const temporary = `${path}.${process.pid}.tmp`
-    await writeFile(temporary, `${JSON.stringify({ version: 1, models: preferences }, null, 2)}\n`, 'utf8')
-    await rename(temporary, path)
-  }
-
-  /** Rebuild the snapshot the settings page reads. */
-  function publish(extra) {
-    snapshot = {
-      provider: PROVIDER,
-      providerName: PROVIDER_NAME,
-      baseURL: options.baseURL,
-      credentialRef: CREDENTIAL_REF,
-      credential: tokenState,
-      catalogSource,
-      models: baseModels().map((model) => {
-        const effective = effectiveModel(model)
-        return {
-          id: model.id,
-          name: effective.name,
-          defaultName: model.name,
-          enabled: effective.enabled,
-          input: effective.input,
-          defaultInput: [...model.input],
-          contextWindow: model.contextWindow,
-          reasoning: model.reasoning ?? null,
-        }
-      }),
-      updatedAt: new Date().toISOString(),
-      error: null,
-      ...(extra ?? {}),
-    }
-    return snapshot
-  }
-
-  /** Resolve reasoning metadata for one model. */
-  function reasoningOf(model) {
-    const levels = Array.isArray(model.reasoning) ? model.reasoning.filter((level) => level !== 'off') : []
-    if (levels.length === 0) return undefined
-    return {
-      efforts: levels.map((level) => ({ id: level, name: level })),
-      defaultEffort: levels.includes('medium') ? 'medium' : levels[0],
-    }
-  }
-
-  /** Describe one model with the metadata the harness validates. */
-  function describeModel(model) {
-    const reasoning = reasoningOf(model)
-    return {
-      provider: PROVIDER,
-      id: model.id,
-      name: model.name,
-      inputModalities: model.input,
-      context: { contextWindow: model.contextWindow },
-      ...(reasoning === undefined ? {} : { reasoning }),
-    }
-  }
-
-  /** Collect the image bytes this request needs, as data URLs. */
-  async function imagePartsOf(messages, signal) {
-    const attachments = ctx.get('attachments')
-    if (attachments === undefined) return new Map()
-    const refs = new Map()
-    for (const message of messages) {
-      for (const block of message.content) {
-        if (block.type === 'image' && block.offloaded !== true) refs.set(block.attachment.attachmentId, block.attachment)
+/** Read the freshest BrainyAIClaw facts; a missing installation is not an error here. */
+async function readBrainyAIClaw(sourcePath) {
+  const dirs = candidateDataDirs(sourcePath)
+  let token
+  let commonPath
+  for (const dir of dirs) {
+    for (const candidate of commonConfigCandidates(dir)) {
+      const document = await readJsonFile(candidate)
+      const value = cleanText(document?.claw_user_token)
+      if (value !== '') {
+        token = value
+        commonPath = candidate
+        break
       }
     }
-    const parts = new Map()
-    for (const [id, ref] of refs) {
-      const target = {
-        ...requestImageDimensions(ref.width, ref.height, REQUEST_IMAGE_MAX_PIXELS),
-        maxBytes: REQUEST_IMAGE_MAX_BYTES,
+    if (token !== undefined) break
+  }
+  let provider
+  let openClawPath
+  for (const dir of dirs) {
+    for (const candidate of openClawCandidates(dir)) {
+      const document = await readJsonFile(candidate)
+      const value = pickClawProvider(document)
+      if (value !== undefined) {
+        provider = value
+        openClawPath = candidate
+        break
       }
-      const prepared = await attachments.readImageRequest(ref, target, signal)
-      parts.set(id, `data:${prepared.mediaType};base64,${Buffer.from(prepared.data).toString('base64')}`)
     }
-    return parts
+    if (provider !== undefined) break
+  }
+  return { token, commonPath, provider, openClawPath }
+}
+
+/** One full sync: credentials, provider profile, default-model repair and health snapshot. */
+async function syncNow(api) {
+  const { ctx, config, settings, credentials } = api
+  const cache = (await readJsonFile(cacheFile())) ?? {}
+  const previousHealth = (await readJsonFile(healthFile())) ?? {}
+  const preferences = readPreferences(config)
+  const health = {
+    provider: PROVIDER_ID,
+    displayName: PROVIDER_NAME,
+    credentialRef: CREDENTIAL_REF,
+    at: new Date().toISOString(),
+  }
+  let token
+  let provider
+  let commonPath
+  let openClawPath
+  try {
+    const facts = await readBrainyAIClaw(config.sourcePath)
+    token = facts.token
+    provider = facts.provider
+    commonPath = facts.commonPath
+    openClawPath = facts.openClawPath
+  } catch (error) {
+    warn('cannot read BrainyAIClaw configuration', error)
+    health.readError = String(error?.message ?? error)
   }
 
-  /** Assemble the gateway request body for one call. */
-  async function requestBodyOf(options2) {
-    const imageParts = await imagePartsOf(options2.messages, options2.signal)
-    const body = {
-      model: options2.model,
-      messages: toOpenAiMessages(options2, imageParts),
-      stream: true,
-      stream_options: { include_usage: true },
+  let upstream = normalizeBaseURL(config.upstreamBaseURL)
+  let headers = {}
+  let timeoutMs = 600_000
+  let rawModels = []
+  let usedCache = false
+  if (provider !== undefined) {
+    const base = typeof provider.baseUrl === 'string' ? provider.baseUrl : ''
+    if (upstream === '') {
+      upstream = base !== '' && !isLocalUrl(base)
+        ? normalizeBaseURL(base)
+        : (await upstreamFromInstall()) ?? normalizeBaseURL(cache.upstream) ?? FALLBACK_UPSTREAM
     }
-    const tools = toOpenAiTools(options2.tools)
-    if (tools !== undefined) body.tools = tools
-    if (Number.isInteger(options2.maxTokens) && options2.maxTokens > 0) body.max_tokens = options2.maxTokens
-    if (typeof options2.temperature === 'number') body.temperature = options2.temperature
-    const effort = options2.reasoningEffort
-    if (typeof effort === 'string' && effort !== 'off') body.reasoning_effort = effort
-    return body
+    headers = stringHeaders(provider.headers)
+    timeoutMs = timeoutOf(provider.timeoutSeconds)
+    rawModels = Array.isArray(provider.models) ? provider.models : []
+  } else {
+    usedCache = Array.isArray(cache.models) && cache.models.length > 0
+    upstream = upstream || normalizeBaseURL(cache.upstream) || FALLBACK_UPSTREAM
+    headers = stringHeaders(cache.headers)
+    timeoutMs = Number.isFinite(cache.timeoutMs) ? cache.timeoutMs : 600_000
+    rawModels = Array.isArray(cache.models) ? cache.models : []
   }
 
-  /**
-   * Stream one model call as harness chunks.
-   *
-   * A `block-end` closes a block with its complete content — the assembler keeps
-   * what the terminal close carries, so an empty one would erase the deltas.
-   */
-  async function* stream(options2) {
-    let token
+  // Remember what the probe uses: it talks to the gateway itself, so it needs
+  // the same endpoint and deployment headers as the route.
+  api.endpoint = { upstream, headers, timeoutMs }
+
+  // Token: keep BrainyAIClaw's current value authoritative. If BrainyAIClaw has
+  // no token right now the stored credential (possibly seeded by an earlier
+  // run) stays in place, so the route keeps working after BrainyAIClaw is gone.
+  if (token !== undefined) {
     try {
-      ;({ token } = await resolveToken())
+      const current = await credentials.resolve(CREDENTIAL_REF)
+      if (current?.value !== token) {
+        await credentials.set(CREDENTIAL_REF, token)
+        health.credential = current === undefined ? 'seeded' : 'rotated'
+      } else {
+        health.credential = 'current'
+      }
+      health.credentialError = null
     } catch (error) {
-      yield { type: 'finish', reason: { kind: 'error', failure: { message: error.message, code: error.code ?? 'MISSING_CREDENTIAL' } } }
-      return
+      health.credential = 'error'
+      health.credentialError = String(error?.message ?? error)
+      warn('cannot store the BrainyAIClaw token', error)
     }
-
-    let body
+  } else {
     try {
-      body = await requestBodyOf(options2)
+      const current = await credentials.resolve(CREDENTIAL_REF)
+      health.credential = current?.value ? 'cached' : 'missing'
+      health.credentialError = null
     } catch (error) {
-      yield { type: 'finish', reason: { kind: 'error', failure: { message: `could not prepare the BAC request: ${error?.message ?? error}`, code: 'INVALID_REQUEST' } } }
-      return
+      health.credential = 'error'
+      health.credentialError = String(error?.message ?? error)
     }
+    health.readError = health.readError ?? 'BrainyAIClaw claw_user_token not found; using the stored credential when present'
+  }
+  if (token !== undefined) health.tokenExpiresAt = tokenExpiry(token)
 
-    if (options2.signal?.aborted === true) {
-      yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'the request was cancelled', code: 'ABORTED' } } }
-      return
+  const models = buildModels(rawModels, preferences)
+  health.modelCount = models.length
+  health.models = models.map((model) => model.id)
+  health.usedCache = usedCache
+  health.source = {
+    ...(commonPath === undefined ? {} : { credentials: commonPath }),
+    ...(openClawPath === undefined ? {} : { catalog: openClawPath }),
+  }
+
+  if (models.length > 0 && upstream !== '') {
+    const profile = {
+      displayName: PROVIDER_NAME,
+      api: 'openai-completions',
+      baseURL: upstream,
+      apiKeyEnv: CREDENTIAL_REF,
+      timeoutMs,
+      headers,
+      compat: {
+        supportsStore: false,
+        supportsReasoningEffort: true,
+        supportsUsageInStreaming: true,
+        supportsFinishReason: true,
+      },
+      models,
     }
-
-    const controller = new AbortController()
-    const onAbort = () => controller.abort(options2.signal?.reason)
-    options2.signal?.addEventListener('abort', onAbort, { once: true })
-    const timeout = setTimeout(() => controller.abort(new Error('BAC request timed out')), options.timeoutMs)
-    timeout.unref?.()
-
-    let response
+    health.upstream = upstream
     try {
-      response = await fetch(`${options.baseURL.replace(/\/+$/, '')}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          accept: 'text/event-stream',
-          authorization: `Bearer ${token}`,
-          ...GATEWAY_HEADERS,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
+      health.profileWritten = await writeProviderProfileEventually(settings, profile)
+    } catch (error) {
+      health.writeError = String(error?.message ?? error)
+      warn('cannot write the BAC provider profile', error)
+    }
+  } else {
+    health.writeError = 'No BrainyAIClaw catalog is available yet'
+  }
+
+  if (provider !== undefined && rawModels.length > 0) {
+    try {
+      await writeJsonFile(cacheFile(), {
+        upstream,
+        headers,
+        timeoutMs,
+        models: rawModels,
+        at: new Date().toISOString(),
       })
     } catch (error) {
-      clearTimeout(timeout)
-      options2.signal?.removeEventListener('abort', onAbort)
-      if (options2.signal?.aborted === true) {
-        yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'the request was cancelled', code: 'ABORTED' } } }
-        return
-      }
-      yield { type: 'finish', reason: { kind: 'error', failure: { message: `could not reach the BAC gateway: ${error?.message ?? error}`, code: 'NETWORK' } } }
-      return
+      warn('cannot write the sync cache', error)
     }
+  }
 
+  health.providerActive = await waitForRoute(ctx, 4000)
+  if (health.providerActive === true) {
     try {
-      if (!response.ok) {
-        const detail = await response.text().catch(() => '')
-        // A rejected token may simply be stale: force the next call to re-read it.
-        if (response.status === 401) {
-          tokenCache = undefined
-          tokenState = { configured: false, source: null, checkedAt: new Date().toISOString() }
-        }
-        yield {
-          type: 'finish',
-          reason: {
-            kind: 'error',
-            failure: {
-              message: `the BAC gateway answered HTTP ${response.status}${detail === '' ? '' : `: ${detail.slice(0, 500)}`}`,
-              code:
-                response.status === 401
-                  ? 'INVALID_CREDENTIAL'
-                  : response.status === 429
-                    ? 'RATE_LIMIT'
-                    : `HTTP_${response.status}`,
-              status: response.status,
-            },
-          },
-        }
-        return
+      const routes = ctx.llm.listProviders().map((item) => item.id)
+      const selection = ctx.agentDefaultModel?.currentSelection?.()
+      if (selection !== undefined && !routes.includes(selection.provider) && models[0] !== undefined) {
+        await ctx.agentDefaultModel.saveSelection({ provider: PROVIDER_ID, model: models[0].id })
+        health.defaultModel = { provider: PROVIDER_ID, model: models[0].id }
+        note(`default model moved to ${PROVIDER_ID}/${models[0].id} because ${selection.provider} is no longer available`)
       }
-
-      /** Open blocks by harness index: `{ blockType, text }`. */
-      const open = new Map()
-      let nextIndex = 0
-      let reasoningIndex
-      let textIndex
-      const toolSlots = new Map()
-      let finishReason
-      let produced = false
-
-      const openBlock = (blockType) => {
-        const index = nextIndex++
-        open.set(index, { blockType, text: '' })
-        return index
-      }
-      /** Close one block with its accumulated content. */
-      const closeBlock = (index) => {
-        const partial = open.get(index)
-        if (partial === undefined) return undefined
-        open.delete(index)
-        if (partial.blockType === 'reasoning') return { type: 'block-end', index, block: { type: 'reasoning', text: partial.text } }
-        if (partial.blockType === 'text') return { type: 'block-end', index, block: { type: 'text', text: partial.text } }
-        return undefined
-      }
-
-      const decoder = new TextDecoder()
-      let buffer = ''
-      const reader = response.body.getReader()
-      let usage
-
-      try {
-        for (;;) {
-          const { done, value } = await reader.read()
-          if (done) break
-          buffer += decoder.decode(value, { stream: true })
-          let newline
-          while ((newline = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, newline).replace(/\r$/, '')
-            buffer = buffer.slice(newline + 1)
-            if (!line.startsWith('data:')) continue
-            const payload = line.slice(5).trim()
-            if (payload === '' || payload === '[DONE]') continue
-            let event
-            try {
-              event = JSON.parse(payload)
-            } catch {
-              continue
-            }
-            if (event?.error !== null && event?.error !== undefined) {
-              const message = event.error.message ?? String(event.error)
-              yield { type: 'finish', reason: { kind: 'error', failure: { message: `BAC gateway error: ${message}`, code: 'PROVIDER' } } }
-              return
-            }
-            if (event?.usage !== null && event?.usage !== undefined) {
-              const measured = usageOf(event.usage)
-              if (measured !== undefined) usage = measured
-            }
-            const choice = Array.isArray(event?.choices) ? event.choices[0] : undefined
-            if (choice === undefined || choice === null) continue
-            if (typeof choice.finish_reason === 'string' && choice.finish_reason !== '') finishReason = choice.finish_reason
-            const delta = choice.delta
-            if (delta === null || typeof delta !== 'object') continue
-
-            const reasoningText = [delta.reasoning_content, delta.reasoning, delta.reasoning_text].find(
-              (candidate) => typeof candidate === 'string' && candidate !== '',
-            )
-            if (typeof reasoningText === 'string') {
-              if (reasoningIndex === undefined) {
-                reasoningIndex = openBlock('reasoning')
-                yield { type: 'block-start', index: reasoningIndex, blockType: 'reasoning' }
-              }
-              open.get(reasoningIndex).text += reasoningText
-              produced = true
-              yield { type: 'reasoning-delta', index: reasoningIndex, text: reasoningText }
-            }
-
-            if (typeof delta.content === 'string' && delta.content !== '') {
-              if (reasoningIndex !== undefined) {
-                const close = closeBlock(reasoningIndex)
-                if (close !== undefined) yield close
-                reasoningIndex = undefined
-              }
-              if (textIndex === undefined) {
-                textIndex = openBlock('text')
-                yield { type: 'block-start', index: textIndex, blockType: 'text' }
-              }
-              open.get(textIndex).text += delta.content
-              produced = true
-              yield { type: 'text-delta', index: textIndex, text: delta.content }
-            }
-
-            if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
-              if (reasoningIndex !== undefined) {
-                const close = closeBlock(reasoningIndex)
-                if (close !== undefined) yield close
-                reasoningIndex = undefined
-              }
-              if (textIndex !== undefined) {
-                const close = closeBlock(textIndex)
-                if (close !== undefined) yield close
-                textIndex = undefined
-              }
-              for (const call of delta.tool_calls) {
-                const slot = Number.isInteger(call?.index) ? call.index : 0
-                let entry = toolSlots.get(slot)
-                if (entry === undefined) {
-                  const index = openBlock('tool-call')
-                  entry = { index, id: '', name: '', arguments: '' }
-                  toolSlots.set(slot, entry)
-                  yield { type: 'block-start', index, blockType: 'tool-call' }
-                }
-                if (typeof call?.id === 'string' && call.id !== '') entry.id = call.id
-                if (typeof call?.function?.name === 'string' && call.function.name !== '') entry.name = call.function.name
-                const argumentsDelta = typeof call?.function?.arguments === 'string' ? call.function.arguments : ''
-                entry.arguments += argumentsDelta
-                produced = true
-                yield {
-                  type: 'tool-call-delta',
-                  index: entry.index,
-                  id: entry.id === '' ? `call-${slot}` : entry.id,
-                  ...(entry.name === '' ? {} : { name: entry.name }),
-                  argumentsDelta,
-                }
-              }
-            }
-          }
-        }
-      } finally {
-        // Close anything still open, in stream order.
-        for (const index of [...open.keys()].sort((left, right) => left - right)) {
-          const partial = open.get(index)
-          if (partial.blockType === 'tool-call') {
-            const entry = [...toolSlots.values()].find((candidate) => candidate.index === index)
-            open.delete(index)
-            yield {
-              type: 'block-end',
-              index,
-              block: {
-                type: 'tool-call',
-                id: entry === undefined || entry.id === '' ? `call-${index}` : entry.id,
-                name: entry?.name ?? '',
-                arguments: entry === undefined || entry.arguments === '' ? '{}' : entry.arguments,
-              },
-            }
-          } else {
-            const close = closeBlock(index)
-            if (close !== undefined) yield close
-          }
-        }
-        reader.releaseLock?.()
-      }
-
-      if (usage !== undefined) yield { type: 'usage', usage }
-      const reason = finishReasonOf(finishReason)
-      if (!produced && reason.kind === 'stop') {
-        yield { type: 'finish', reason: { kind: 'error', failure: { message: 'the BAC gateway returned an empty response', code: 'EMPTY_RESPONSE' } } }
-        return
-      }
-      yield { type: 'finish', reason }
     } catch (error) {
-      if (options2.signal?.aborted === true) {
-        yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'the request was cancelled', code: 'ABORTED' } } }
+      warn('cannot repair the default model', error)
+    }
+    const lastSmokeAt = typeof previousHealth?.smoke?.at === 'string' ? Date.parse(previousHealth.smoke.at) : 0
+    const smokeStale = Number.isFinite(lastSmokeAt) ? Date.now() - lastSmokeAt > 3_600_000 : true
+    if (models[0] !== undefined && (health.profileWritten === true || smokeStale)) {
+      health.smoke = await smokeTest(ctx, models[0].id)
+      if (health.smoke.ok) note(`smoke call passed: ${models[0].id} in ${health.smoke.latencyMs}ms`)
+      else warn(`smoke call failed: ${health.smoke.error ?? health.smoke.finish}`)
+    } else if (previousHealth?.smoke !== undefined) {
+      health.smoke = previousHealth.smoke
+    }
+  }
+
+  try {
+    await writeJsonFile(healthFile(), health)
+  } catch (error) {
+    warn('cannot write the health snapshot', error)
+  }
+  return health
+}
+
+/** One tiny model call that proves DSH → pi-ai → BAC works with the stored credential. */
+async function smokeTest(ctx, model) {
+  const startedAt = Date.now()
+  let text = ''
+  let finish
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error('smoke call timed out')), 60_000)
+  timer.unref?.()
+  try {
+    for await (const chunk of ctx.llm.stream({
+      provider: PROVIDER_ID,
+      model,
+      maxTokens: 64,
+      signal: controller.signal,
+      messages: [{
+        role: 'user',
+        content: [{ type: 'text', text: 'Reply with exactly one word: ready' }],
+      }],
+    })) {
+      if (chunk.type === 'text-delta') text += chunk.text
+      else if (chunk.type === 'finish') finish = chunk.reason
+    }
+    const failed = finish?.kind === 'error' || finish?.kind === 'aborted'
+    return {
+      model,
+      ok: !failed && (finish?.kind === 'stop' || finish?.kind === 'tool-calls'),
+      finish: finish?.kind ?? null,
+      text: text.slice(0, 120),
+      latencyMs: Date.now() - startedAt,
+      at: new Date().toISOString(),
+    }
+  } catch (error) {
+    return {
+      model,
+      ok: false,
+      finish: 'error',
+      text: text.slice(0, 120),
+      error: String(error?.message ?? error),
+      latencyMs: Date.now() - startedAt,
+      at: new Date().toISOString(),
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function readPreferences(config) {
+  const ref = config.modelPreferences
+  if (ref !== undefined && typeof ref.get === 'function') {
+    const value = ref.get()
+    return Array.isArray(value) ? value : []
+  }
+  return Array.isArray(config.modelPreferences) ? config.modelPreferences : []
+}
+
+function readVolatile(config, key, fallback) {
+  const ref = config[key]
+  if (ref !== undefined && typeof ref.get === 'function') {
+    const value = ref.get()
+    return value === undefined ? fallback : value
+  }
+  return config[key] === undefined ? fallback : config[key]
+}
+
+/** Write the route profile into the pi-ai providers dict; skip identical writes. */
+async function writeProviderProfile(settings, profile) {
+  let descriptor = settings.describe().find((item) => item.ns === PI_AI_NS)
+  if (descriptor === undefined) throw new Error(`settings namespace "${PI_AI_NS}" is not mounted`)
+  // Compare against the RAW user layer, not the resolved value: the resolved
+  // value carries every schema default, so it could never equal the profile
+  // this plugin writes and the route would be rewritten on every pass.
+  const current = isRecord(descriptor.user) && isRecord(descriptor.user.providers)
+    ? descriptor.user.providers[PROVIDER_ID]
+    : undefined
+  if (current !== undefined && stableStringify(current) === stableStringify(profile)) return false
+  try {
+    await settings.mutate(PI_AI_NS, [{ op: 'set', path: ['providers', PROVIDER_ID], value: profile }], descriptor.revision)
+  } catch (error) {
+    if (!/conflict/iu.test(String(error?.message ?? error))) throw error
+    descriptor = settings.describe().find((item) => item.ns === PI_AI_NS)
+    if (descriptor === undefined) throw error
+    await settings.mutate(PI_AI_NS, [{ op: 'set', path: ['providers', PROVIDER_ID], value: profile }], descriptor.revision)
+  }
+  return true
+}
+
+async function waitForRoute(ctx, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (ctx.llm.listProviders().some((item) => item.id === PROVIDER_ID)) return true
+    if (Date.now() >= deadline) return false
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+}
+
+/**
+ * One chat call straight to BrainyAIClaw's gateway. The probe must not go
+ * through `ctx.llm`: the pi-ai adapter refuses content and efforts a model's
+ * declared profile rejects, which is exactly what this test exists to measure.
+ */
+/** Resolve the endpoint the route uses, reading BrainyAIClaw (then the cache) when sync has not run yet. */
+async function resolveEndpoint(api) {
+  if (api.endpoint !== undefined && api.endpoint.upstream !== '') return api.endpoint
+  const cache = (await readJsonFile(cacheFile())) ?? {}
+  let upstream = normalizeBaseURL(api.config.upstreamBaseURL)
+  let headers = {}
+  let timeoutMs = 600_000
+  try {
+    const facts = await readBrainyAIClaw(api.config.sourcePath)
+    if (facts.provider !== undefined) {
+      const base = typeof facts.provider.baseUrl === 'string' ? facts.provider.baseUrl : ''
+      if (upstream === '') {
+        upstream = base !== '' && !isLocalUrl(base)
+          ? normalizeBaseURL(base)
+          : (await upstreamFromInstall()) ?? normalizeBaseURL(cache.upstream) ?? FALLBACK_UPSTREAM
+      }
+      headers = stringHeaders(facts.provider.headers)
+      timeoutMs = timeoutOf(facts.provider.timeoutSeconds)
+    }
+  } catch {
+    // Fall through to the cache.
+  }
+  if (upstream === '') upstream = normalizeBaseURL(cache.upstream) || FALLBACK_UPSTREAM
+  if (Object.keys(headers).length === 0) headers = stringHeaders(cache.headers)
+  if (!Number.isFinite(timeoutMs)) timeoutMs = Number.isFinite(cache.timeoutMs) ? cache.timeoutMs : 600_000
+  api.endpoint = { upstream, headers, timeoutMs }
+  return api.endpoint
+}
+
+async function callGateway(api, signal, { model, content, reasoningEffort, maxTokens }) {
+  const endpoint = await resolveEndpoint(api)
+  if (endpoint.upstream === '') throw new Error('BAC endpoint is not resolved yet')
+  const credential = await api.credentials.resolve(CREDENTIAL_REF)
+  const token = cleanText(credential?.value)
+  if (token === '') throw new Error(`credential ${CREDENTIAL_REF} is not configured`)
+  const startedAt = Date.now()
+  const response = await fetch(`${endpoint.upstream}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      ...endpoint.headers,
+      'content-type': 'application/json',
+      authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      model,
+      stream: false,
+      max_tokens: maxTokens,
+      messages: [{ role: 'user', content }],
+      ...reasoningEffort === undefined ? {} : { reasoning_effort: reasoningEffort },
+    }),
+    signal,
+  })
+  const body = await response.text()
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} ${body.slice(0, 160)}`)
+  }
+  let document
+  try {
+    document = JSON.parse(body)
+  } catch {
+    throw new Error(`unreadable reply: ${body.slice(0, 160)}`)
+  }
+  const message = document?.choices?.[0]?.message ?? {}
+  const text = typeof message.content === 'string' ? message.content : ''
+  const thinking = [message.reasoning, message.reasoning_content]
+    .filter((item) => typeof item === 'string')
+    .join('')
+  return { text, thinking, latencyMs: Date.now() - startedAt }
+}
+
+/** Answer whether a red square reached the model: it must name the colour. */
+function imageAnswerLooksInformed(text) {
+  return /红|red|crimson|scarlet|色|colour|color/i.test(text)
+}
+
+/** Probe one model: text, image, then every reasoning level. */
+async function probeModel(api, model, isLive = () => true) {
+  // The stored shape stays small on purpose: this result is written into the
+  // profile patch, so it keeps flags and timings, never reply text.
+  const result = {
+    model,
+    at: new Date().toISOString(),
+    running: false,
+    textOk: false,
+    textMs: 0,
+    imageOk: false,
+    imageMs: 0,
+    levels: [],
+    suggestedLevels: {},
+    complete: false,
+    note: '',
+  }
+  const aborted = new AbortController()
+  const stop = () => { aborted.abort(new Error('probe cancelled')) }
+  // A slow gateway plus eight calls needs a generous ceiling; each call has its
+  // own timeout, so one stuck request cannot consume the whole budget.
+  const deadline = setTimeout(stop, 600_000)
+  deadline.unref?.()
+  const once = async (options, timeoutMs) => {
+    const timer = new AbortController()
+    const cap = setTimeout(() => timer.abort(new Error('probe timed out')), timeoutMs)
+    cap.unref?.()
+    try {
+      return await callGateway(api, AbortSignal.any([aborted.signal, timer.signal]), options)
+    } finally {
+      clearTimeout(cap)
+    }
+  }
+  try {
+    try {
+      const reply = await once({
+        model,
+        maxTokens: 32,
+        content: 'Reply with exactly one word: ready',
+      }, 90_000)
+      result.textOk = reply.text.trim() !== ''
+      result.textMs = reply.latencyMs
+    } catch (error) {
+      result.note = `text: ${String(error?.message ?? error).slice(0, 140)}`
+    }
+    if (!isLive()) return result
+
+    try {
+      const reply = await once({
+        model,
+        maxTokens: 96,
+        content: [
+          { type: 'text', text: '这张图片是什么颜色？只回答颜色。' },
+          { type: 'image_url', image_url: { url: `data:image/png;base64,${TEST_IMAGE}` } },
+        ],
+      }, 90_000)
+      const informed = imageAnswerLooksInformed(reply.text)
+      result.imageOk = informed
+      result.imageMs = reply.latencyMs
+      if (!informed && result.note === '') result.note = 'image: reply did not name the colour'
+    } catch (error) {
+      if (result.note === '') result.note = `image: ${String(error?.message ?? error).slice(0, 140)}`
+    }
+
+    for (const level of LEVELS) {
+      if (!isLive()) break
+      try {
+        const reply = await once({
+          model,
+          maxTokens: 384,
+          reasoningEffort: level,
+          content: '计算 17×23，逐个步骤简要说明，最后一行只写结果数字。',
+        }, 90_000)
+        const answered = /\d/.test(reply.text)
+        result.levels.push({
+          level,
+          ok: answered,
+          ms: reply.latencyMs,
+        })
+        if (answered) result.suggestedLevels[level] = level
+        else if (result.note === '') result.note = `${level}: reply carried no result`
+      } catch (error) {
+        result.levels.push({ level, ok: false, ms: 0 })
+        if (result.note === '') result.note = `${level}: ${String(error?.message ?? error).slice(0, 140)}`
+      }
+    }
+    if (Object.keys(result.suggestedLevels).length === 0) {
+      // Keep the route serviceable: an endpoint that refused every explicit
+      // level still works with the default set.
+      result.suggestedLevels = { ...DEFAULT_LEVELS }
+    }
+    result.complete = isLive() && result.levels.length === LEVELS.length
+    if (!result.complete && result.note === '') result.note = 'probe interrupted'
+  } finally {
+    clearTimeout(deadline)
+  }
+  return result
+}
+
+/** Store one probe result through the config editor, which keeps volatile fields live. */
+async function writeProbeResult(ctx, model, result) {
+  const entry = ctx.fiber.entry
+  const editor = ctx.get('configEditor')
+  if (entry === undefined || editor === undefined) throw new Error('probe results cannot be stored in this profile')
+  await editor.edit(entry, (current) => {
+    const probeResults = isRecord(current?.probeResults) ? current.probeResults : {}
+    return { ...current, probeResults: { ...probeResults, [model]: result } }
+  })
+}
+
+/** Host plugin body. */
+export function apply(ctx, rawConfig = {}) {
+  const config = {
+    sourcePath: cleanText(rawConfig.sourcePath),
+    upstreamBaseURL: cleanText(rawConfig.upstreamBaseURL),
+    syncIntervalMs: Number(rawConfig.syncIntervalMs) >= MIN_INTERVAL_MS
+      ? Math.trunc(Number(rawConfig.syncIntervalMs))
+      : DEFAULT_INTERVAL_MS,
+    modelPreferences: rawConfig.modelPreferences,
+    syncRevision: rawConfig.syncRevision,
+    probeRequest: rawConfig.probeRequest,
+    probeResults: rawConfig.probeResults,
+  }
+
+  ctx.inject(['settings', 'credentials'], (child) => {
+    const api = { ctx, config, settings: child.settings, credentials: child.credentials, endpoint: undefined }
+    let disposed = false
+    let running = false
+    let pending = false
+    let timer
+    let probing = false
+    /** The request id each model is currently answering; a newer request replaces it. */
+    const handledRequests = new Map()
+    /** A request that arrived while another probe was running; started when that one ends. */
+    let queuedRequest
+    // A stored revision is not a fresh request: start from what was already there.
+    let lastSyncRevision = Number(readVolatile(config, 'syncRevision', 0))
+
+    /**
+     * Run outside the HMR transaction that is mounting this plugin. A settings
+     * write goes through that queue, which refuses nested transactions; a
+     * timer or listener created inside the transaction inherits its async
+     * context, so every sync has to cross this boundary, not just the first.
+     */
+    const outsideTransaction = (operation) => {
+      const hmr = ctx.get('hmr')
+      const executing = hmr?.executing
+      if (executing !== undefined && typeof executing.exit === 'function') {
+        executing.exit(operation)
         return
       }
-      yield { type: 'finish', reason: { kind: 'error', failure: { message: `the BAC stream failed: ${error?.message ?? error}`, code: 'PROVIDER' } } }
-    } finally {
-      clearTimeout(timeout)
-      options2.signal?.removeEventListener('abort', onAbort)
+      operation()
     }
-  }
 
-  /**
-   * The provider adapter. Every member the LLM runtime reaches for exists here,
-   * so the route behaves like a first-class provider without importing any
-   * harness package: a profile-installed bundle cannot resolve them.
-   */
-  const adapter = {
-    providerInfo() {
-      return { id: PROVIDER, name: PROVIDER_NAME }
-    },
-    providerRetryPolicy() {
-      return undefined
-    },
-    imageRequestPricing() {
-      return undefined
-    },
-    imageRequestTarget(_provider, _model, image) {
-      return {
-        ...requestImageDimensions(image.width, image.height, REQUEST_IMAGE_MAX_PIXELS),
-        maxBytes: REQUEST_IMAGE_MAX_BYTES,
-      }
-    },
-    listModels() {
-      return Promise.resolve(
-        enabledModels().map((model) => ({
-          provider: PROVIDER,
-          id: model.id,
-          name: model.name,
-          inputModalities: model.input,
-        })),
-      )
-    },
-    resolveModel(_provider, id) {
-      try {
-        return Promise.resolve(describeModel(modelOf(id)))
-      } catch (error) {
-        return Promise.reject(error)
-      }
-    },
-    prepareCall(_provider, id) {
-      try {
-        const model = describeModel(modelOf(id))
-        return Promise.resolve({ model, stream: (options2) => stream(options2) })
-      } catch (error) {
-        return Promise.reject(error)
-      }
-    },
-    stream(options2) {
-      return stream(options2)
-    },
-  }
-
-  // Exactly one adapter may own a route, and `registerAdapter` refuses the
-  // whole call when a provider is already claimed. `llm-pi-ai` is the owner
-  // whenever it serves this route, so claiming it here too would take both
-  // registrations down.
-  if (options.registerRoute) {
-    ctx.llm.registerAdapter([PROVIDER], adapter)
-  } else {
-    note('route registration is left to llm-pi-ai; set registerRoute: true to claim it here')
-  }
-
-  // --- settings page HTTP surface -------------------------------------------
-
-  /** Answer an untrusted or unauthenticated request; true when it was rejected. */
-  function rejected(req, res) {
-    const connection = ctx.get('connection')
-    if (connection === undefined) return false
-    const rejection = connection.requestRejection?.(req)
-    if (rejection === undefined || rejection === false) return false
-    res.statusCode = typeof rejection === 'number' ? rejection : 403
-    res.end()
-    return true
-  }
-
-  function sendJson(res, status, payload) {
-    res.statusCode = status
-    res.setHeader('content-type', 'application/json; charset=utf-8')
-    res.setHeader('cache-control', 'no-store')
-    res.end(JSON.stringify(payload))
-  }
-
-  /** Read one bounded JSON body; `undefined` past the ceiling or when malformed. */
-  async function readJsonBody(req) {
-    const limit = 64 * 1024
-    const chunks = []
-    let total = 0
-    for await (const chunk of req) {
-      total += chunk.length
-      if (total > limit) return undefined
-      chunks.push(chunk)
-    }
-    try {
-      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      return parsed !== null && typeof parsed === 'object' ? parsed : undefined
-    } catch {
-      return undefined
-    }
-  }
-
-  // The web carrier is provided by a later bundle layer, so the routes wait for
-  // it instead of reading it once here: `ctx.inject` re-runs this block when the
-  // service arrives, and disposes it when the service leaves.
-  const webServer = ctx.get('webServer')
-  if (webServer === undefined) {
-    ctx.inject(['webServer'], (child) => {
-      registerRoutes(child.get('webServer'), child)
-    })
-  } else {
-    registerRoutes(webServer, ctx)
-  }
-
-  /**
-   * Register the two routes the settings page calls.
-   * @param server - the composition's web carrier.
-   * @param owner - the context whose effect owns the registrations.
-   */
-  function registerRoutes(server, owner) {
-    if (server === undefined || typeof server.register !== 'function') return
-
-    owner.effect(
-      () =>
-        server.register({
-          kind: 'exact',
-          path: CATALOG_ROUTE,
-          handler: async (req, res) => {
-            if (rejected(req, res)) return
-            if (req.method !== 'GET') {
-              res.statusCode = 405
-              res.setHeader('allow', 'GET')
-              res.end()
-              return
-            }
-            try {
-              await syncCredential()
-            } catch (error) {
-              warn('credential sync failed', error)
-            }
-            await refreshCatalog()
-            sendJson(res, 200, publish())
-          },
-        }),
-      `dsh-brainyaiclaw: GET ${CATALOG_ROUTE}`,
-    )
-
-    owner.effect(
-      () =>
-        server.register({
-          kind: 'exact',
-          path: PREFERENCES_ROUTE,
-          handler: async (req, res) => {
-            if (rejected(req, res)) return
-            if (req.method !== 'POST') {
-              res.statusCode = 405
-              res.setHeader('allow', 'POST')
-              res.end()
-              return
-            }
-            const body = await readJsonBody(req)
-            if (body === undefined) {
-              sendJson(res, 400, { ok: false, error: 'a JSON body is required' })
-              return
-            }
-            const known = new Set(baseModels().map((model) => model.id))
-            const patch = body.models !== null && typeof body.models === 'object' ? body.models : {}
-            for (const [id, value] of Object.entries(patch)) {
-              if (!known.has(id) || value === null || typeof value !== 'object') continue
-              const next = { ...(preferences[id] ?? {}) }
-              if (typeof value.name === 'string') {
-                const name = value.name.trim()
-                if (name === '') delete next.name
-                else next.name = name
-              }
-              if (typeof value.enabled === 'boolean') next.enabled = value.enabled
-              if (Array.isArray(value.input)) next.input = modalitiesOf(value.input)
-              if (Object.keys(next).length === 0) delete preferences[id]
-              else preferences[id] = next
-            }
-            try {
-              await savePreferences()
-            } catch (error) {
-              sendJson(res, 500, { ok: false, error: `could not save the settings: ${error?.message ?? error}` })
-              return
-            }
-            sendJson(res, 200, { ok: true, catalog: publish() })
-          },
-        }),
-      `dsh-brainyaiclaw: POST ${PREFERENCES_ROUTE}`,
-    )
-  }
-
-  // --- lifecycle ------------------------------------------------------------
-
-  ctx.effect(() => {
-    let disposed = false
-    let timer
-
-    const start = async () => {
-      await loadPreferences()
-      await refreshCatalog()
-      publish()
-      try {
-        await syncCredential()
-      } catch (error) {
-        warn('credential sync failed', error)
-      }
+    const run = () => {
       if (disposed) return
-      // The app rotates its token on its own schedule; keep the store in step.
-      timer = setInterval(
-        () => {
-          void syncCredential().catch((error) => warn('credential sync failed', error))
-        },
-        Math.max(options.syncIntervalMs, 5000),
-      )
+      if (running) {
+        pending = true
+        return
+      }
+      running = true
+      syncNow(api)
+        .catch((error) => warn('sync failed', error))
+        .finally(() => {
+          running = false
+          if (pending && !disposed) {
+            pending = false
+            run()
+          }
+        })
+    }
+
+    /**
+     * Answer one probe request from the BAC page. The stored result carries the
+     * request id it answered, so a restart (which reloads the same request) does
+     * not run the probe twice, and a newer request always replaces an older one.
+     *
+     * The result is written ONCE, when the run finishes. Writing a `running`
+     * placeholder first would rewrite the profile patch, which hot-reloads this
+     * very plugin and kills the run it was about to describe — the page shows
+     * its own spinner for the important part, the wait.
+     */
+    const handleProbe = (request) => {
+      if (!isRecord(request)) return
+      const id = Number(request.id)
+      const model = cleanText(request.model)
+      if (!Number.isFinite(id) || id <= 0 || model === '') return
+      const results = readVolatile(config, 'probeResults', {})
+      const entry = isRecord(results) && isRecord(results[model]) ? results[model] : undefined
+      const stored = entry === undefined ? 0 : Number(entry.requestId)
+      if (Number.isFinite(stored) && stored === id) return
+      // One probe runs at a time. A request that arrives mid-run is queued
+      // rather than dropped: nothing would come back to retry it, and the page
+      // would wait on a spinner that never resolves.
+      if (probing) {
+        if (handledRequests.get(model) !== id) queuedRequest = { id, model }
+        return
+      }
+      probing = true
+      handledRequests.set(model, id)
+      const cancelled = () => handledRequests.get(model) !== id || disposed
+      probeModel(api, model, () => !cancelled())
+        .catch((error) => ({
+          requestId: id,
+          model,
+          at: new Date().toISOString(),
+          running: false,
+          textOk: false,
+          textMs: 0,
+          imageOk: false,
+          imageMs: 0,
+          levels: [],
+          suggestedLevels: { ...DEFAULT_LEVELS },
+          complete: false,
+          note: String(error?.message ?? error).slice(0, 160),
+        }))
+        .then((result) => writeProbeResult(ctx, model, { ...result, requestId: id, running: false }))
+        .catch((error) => warn('cannot store probe result', error))
+        .finally(() => {
+          if (handledRequests.get(model) === id) handledRequests.delete(model)
+          probing = false
+          const next = queuedRequest
+          queuedRequest = undefined
+          if (next !== undefined && !disposed) {
+            outsideTransaction(() => { handleProbe(next) })
+          }
+        })
+    }
+
+    child.effect(() => {
+      outsideTransaction(run)
+      // A request stored before this activation (a page ask, or a restart that
+      // interrupted one) still has to run; the stored result skips a repeat.
+      outsideTransaction(() => { handleProbe(readVolatile(config, 'probeRequest', undefined)) })
+      timer = setInterval(() => outsideTransaction(run), config.syncIntervalMs)
       timer.unref?.()
-    }
-
-    void start().catch((error) => warn('startup failed', error))
-
-    return () => {
-      disposed = true
-      if (timer !== undefined) clearInterval(timer)
-    }
+      // A BAC preference save or a Models-page edit converges the route. Our
+      // own profile write also lands here; the next pass compares equal and
+      // stops, so this never loops.
+      const off = child.on('settings/document-updated', (ns) => {
+        if (ns === PI_AI_NS) outsideTransaction(run)
+        if (ns !== OWN_NS) return
+        outsideTransaction(() => {
+          handleProbe(readVolatile(config, 'probeRequest', undefined))
+          // Only an explicit sync request re-runs the sync; a probe result
+          // write must not start one.
+          const revision = Number(readVolatile(config, 'syncRevision', 0))
+          if (!Number.isFinite(revision) || revision === lastSyncRevision) return
+          lastSyncRevision = revision
+          run()
+        })
+      })
+      return () => {
+        disposed = true
+        if (timer !== undefined) clearInterval(timer)
+        off()
+      }
+    })
   })
 }
