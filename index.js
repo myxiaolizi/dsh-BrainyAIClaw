@@ -25,6 +25,7 @@
  */
 
 import { createRequire } from 'node:module'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -356,6 +357,99 @@ function stableStringify(value) {
   return JSON.stringify(value) ?? 'null'
 }
 
+/**
+ * Merge what the Models page changed into the profile this plugin is about to
+ * write.
+ *
+ * The plugin rewrites `providers.bac` on every pass, so a plain overwrite would
+ * silently discard anything the person edited on Settings → Models (a renamed
+ * model, a new model they added, a corrected context window) the moment the next
+ * sync ran. A three-way diff against the profile this plugin wrote LAST time
+ * separates their edits from the plugin's own: only the fields that did not come
+ * from the plugin are carried over, and everything the plugin owns (endpoint,
+ * key reference, deployment headers, and the catalog it reads from
+ * BrainyAIClaw) keeps winning.
+ *
+ * @param previous - the profile this plugin wrote last time, or undefined on a first run.
+ * @param current - the profile stored in the profile right now.
+ * @param next - the profile this pass produced from BrainyAIClaw's catalog.
+ * @returns `next` with the person's edits layered back in.
+ */
+function mergeUserEdits(previous, current, next) {
+  // Always hand back a fresh object and a fresh models array: returning the
+  // caller's own profile would let a later edit mutate this pass's baseline.
+  const base = { ...next, models: (Array.isArray(next.models) ? next.models : []).map((model) => ({ ...model })) }
+  if (!isRecord(current)) return base
+  // The endpoint, credential reference, headers and compat block are the
+  // plugin's: they describe how to reach BrainyAIClaw, not what it serves.
+  const merged = base
+  // No baseline yet (first run after this version, or a deleted baseline file):
+  // treat this pass's own output as the baseline. Everything in the stored
+  // profile then differs from it exactly where a person changed something, so
+  // nothing they did is thrown away on the first pass either.
+  const baseline = isRecord(previous) ? previous : next
+  const previousModels = new Map()
+  if (Array.isArray(baseline.models)) {
+    for (const model of baseline.models) {
+      if (isRecord(model) && typeof model.id === 'string') previousModels.set(model.id, model)
+    }
+  }
+  // Fields a person may own per model. Everything else (context window,
+  // max tokens, compat) stays the plugin's, unless it never had a value.
+  const EDITABLE = ['name', 'input', 'reasoningEfforts', 'maxTokens']
+  const kept = base.models.map((model) => {
+    const before = previousModels.get(model.id)
+    const now = Array.isArray(current.models)
+      ? current.models.find((item) => isRecord(item) && item.id === model.id)
+      : undefined
+    if (!isRecord(now)) return model
+    const result = { ...model }
+    for (const field of EDITABLE) {
+      const pluginHad = isRecord(before) ? stableStringify(before[field]) : undefined
+      const personHas = stableStringify(now[field])
+      // The person's value wins only when it differs from what the plugin last
+      // wrote — otherwise it is the plugin's own old value coming back around.
+      if (personHas !== undefined && personHas !== pluginHad) result[field] = now[field]
+    }
+    return result
+  })
+  // A model the plugin wrote last time but that is GONE from the stored list was
+  // deleted on the Models page. Without this the next pass would simply write it
+  // back, which is what made a deletion look like a no-op.
+  const dropped = new Set()
+  if (isRecord(previous) && Array.isArray(previous.models) && Array.isArray(current.models)) {
+    const stillThere = new Set(current.models.filter(isRecord).map((model) => model.id))
+    for (const model of previous.models) {
+      if (isRecord(model) && typeof model.id === 'string' && !stillThere.has(model.id)) dropped.add(model.id)
+    }
+  }
+  const mergedModels = dropped.size === 0
+    ? kept
+    : kept.filter((model) => !dropped.has(model.id))
+  // Models the person added on the Models page are not in BrainyAIClaw's
+  // catalog, so nothing else would ever produce them: keep them as they are.
+  const known = new Set(mergedModels.map((model) => model.id))
+  if (Array.isArray(current.models)) {
+    for (const model of current.models) {
+      if (!isRecord(model) || typeof model.id !== 'string' || known.has(model.id)) continue
+      // A model the plugin wrote before and BrainyAIClaw stopped offering is
+      // gone on purpose; one it never wrote was added by hand.
+      if (previousModels.has(model.id)) continue
+      // Fill what the page may not have collected: pi-ai needs a positive
+      // capacity on every model and the Models page names the model by `name`.
+      // The route-level fallbacks cover the capacities; these keep the row
+      // readable instead of blank.
+      const added = { ...model }
+      if (typeof added.name !== 'string' || added.name === '') added.name = added.id
+      if (!Array.isArray(added.input) || added.input.length === 0) added.input = ['text']
+      mergedModels.push(added)
+      known.add(model.id)
+    }
+  }
+  merged.models = mergedModels
+  return merged
+}
+
 function tokenExpiry(token) {
   try {
     const payload = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'))
@@ -650,6 +744,35 @@ function readVolatile(config, key, fallback) {
   return config[key] === undefined ? fallback : config[key]
 }
 
+/**
+ * The profile this plugin wrote last time, used as the "before" side of the
+ * three-way merge in {@link mergeUserEdits}. It survives a plugin reload
+ * because it lives beside the sync cache rather than in memory.
+ */
+function baselineFile() {
+  return join(dshHome(), 'brainyaiclaw-provider-baseline.json')
+}
+
+function readLastWritten(settings) {
+  const path = baselineFile()
+  try {
+    const document = JSON.parse(readFileSync(path, 'utf8'))
+    return isRecord(document?.profile) ? document.profile : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function rememberWritten(settings, profile) {
+  const path = baselineFile()
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, `${JSON.stringify({ at: new Date().toISOString(), profile }, null, 2)}\n`, 'utf8')
+  } catch (error) {
+    warn('cannot record the provider baseline', error)
+  }
+}
+
 /** Write the route profile into the pi-ai providers dict; skip identical writes. */
 async function writeProviderProfile(settings, profile) {
   let descriptor = settings.describe().find((item) => item.ns === PI_AI_NS)
@@ -657,18 +780,32 @@ async function writeProviderProfile(settings, profile) {
   // Compare against the RAW user layer, not the resolved value: the resolved
   // value carries every schema default, so it could never equal the profile
   // this plugin writes and the route would be rewritten on every pass.
-  const current = isRecord(descriptor.user) && isRecord(descriptor.user.providers)
+  const readCurrent = () => (isRecord(descriptor.user) && isRecord(descriptor.user.providers)
     ? descriptor.user.providers[PROVIDER_ID]
-    : undefined
-  if (current !== undefined && stableStringify(current) === stableStringify(profile)) return false
+    : undefined)
+  const previous = readLastWritten(settings)
+  const merged = mergeUserEdits(previous, readCurrent(), profile)
+  if (readCurrent() !== undefined && stableStringify(readCurrent()) === stableStringify(merged)) {
+    // Even when the visible profile is already right, the baseline must move so
+    // the next pass can still tell the person's edits from the plugin's.
+    rememberWritten(settings, profile)
+    return false
+  }
   try {
-    await settings.mutate(PI_AI_NS, [{ op: 'set', path: ['providers', PROVIDER_ID], value: profile }], descriptor.revision)
+    await settings.mutate(PI_AI_NS, [{ op: 'set', path: ['providers', PROVIDER_ID], value: merged }], descriptor.revision)
   } catch (error) {
     if (!/conflict/iu.test(String(error?.message ?? error))) throw error
     descriptor = settings.describe().find((item) => item.ns === PI_AI_NS)
     if (descriptor === undefined) throw error
-    await settings.mutate(PI_AI_NS, [{ op: 'set', path: ['providers', PROVIDER_ID], value: profile }], descriptor.revision)
+    const retried = mergeUserEdits(previous, readCurrent(), profile)
+    await settings.mutate(PI_AI_NS, [{ op: 'set', path: ['providers', PROVIDER_ID], value: retried }], descriptor.revision)
+    rememberWritten(settings, profile)
+    return true
   }
+  // The baseline records what the PLUGIN wanted, never the merged result: with
+  // the merged value stored, the person's next edit would look like the
+  // plugin's own and be reset on the pass after that.
+  rememberWritten(settings, profile)
   return true
 }
 

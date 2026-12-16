@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-brainyaiclaw',
+  id: '@local/brainyaiclaw',
   factory(require) {
     const React = require('react')
     const h = React.createElement
