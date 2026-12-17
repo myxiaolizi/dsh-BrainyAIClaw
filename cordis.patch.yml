@@ -13,6 +13,6 @@
 # profile. The Client half adds the "BAC 模型设置" Settings page.
 - insert:
     - id: brainyaiclaw
-      name: '@local/brainyaiclaw'
+      name: 'dsh-brainyaiclaw'
       config:
         syncIntervalMs: 60000

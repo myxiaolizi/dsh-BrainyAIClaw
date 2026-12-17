@@ -1,6 +1,6 @@
 {
   "name": "dsh-brainyaiclaw",
-  "version": "0.3.0-rc.2",
+  "version": "0.3.0-rc.3",
   "description": "把本机 BrainyAIClaw 的模型网关接入 DSH",
   "private": true,
   "type": "module",
